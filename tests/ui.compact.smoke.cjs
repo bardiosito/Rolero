@@ -144,6 +144,7 @@ async function restoreOriginal() {
       assert.ok(await page.evaluate(text => nativeCalls.filter(c => c.action === 'copy').at(-1).text.includes(text), floorReminder));
       await page.locator('#floor-r1-switch').uncheck(); assert.ok(!(await preview()).includes(floorReminder));
       const edited = (await preview()) + '\nNota editada para QA';
+      await page.locator('[data-action="preview-mode"][data-mode="text"]').click();
       await page.locator('#preview-text').fill(edited);
       await page.locator('.preview-card [data-action="copy"]').click();
       assert.equal(await page.evaluate(() => nativeCalls.filter(c => c.action === 'copy').at(-1).text), edited);

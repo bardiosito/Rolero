@@ -9,15 +9,16 @@
   var SHORT_SERVICES = { qx: 'QX', consulta: 'C. externa', urgencias: 'Urgencias', piso: 'Piso', residencia: 'Residencia', cobertura: 'Cobertura', manual: 'Otra' };
   var DAYS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie'];
   var engine = window.Rolero;
+  var roleBoard = window.RoleroBoard;
   var app = document.getElementById('app');
   var state;
-  var revision = 0;
   var toastTimer;
   var lastFocus;
   var pendingImport;
+  var drag = null;
   var ui = {
     tab: 'crear', date: localDate(), shift: 'matutino',
-    preview: '', previewKey: '', previewEdited: false, result: null, absenceType: 'doctor',
+    drafts: {}, draft: null, previewMode: 'tags', absenceType: 'doctor',
     absenceDraft: { doctorId: '', coverDoctorId: '', residentId: '', start: '', end: '', note: '' }, detailStates: {}
   };
 
@@ -57,7 +58,6 @@
   }
   function plainObject(value) { return value && typeof value === 'object' && !Array.isArray(value); }
   function save() {
-    revision += 1;
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
     catch (error) { toast('No se pudo guardar. Exporta un respaldo para conservar tus cambios.'); }
   }
@@ -118,12 +118,35 @@
   }
   function generate() {
     var result = engine.generate(state, { date: ui.date, shift: ui.shift, includeGuards: state.settings.includeGuards, showDoctors: state.settings.showDoctors });
-    var key = ui.date + '|' + ui.shift + '|' + revision;
-    if (ui.previewKey !== key) { ui.preview = result.text; ui.previewKey = key; ui.previewEdited = false; }
-    ui.result = result;
+    var key = ui.date + '|' + ui.shift;
+    var draft = ui.drafts[key];
+    var released = releasedResidents(result);
+    var draftKey = JSON.stringify([result.text, released]);
+    /* El acomodo manual se conserva mientras el rol calculado siga siendo el mismo. */
+    if (!draft || draft.key !== draftKey) {
+      var source = released.length ? roleBoard.release(result.text, released) : result.text;
+      draft = ui.drafts[key] = { key: draftKey, role: result.text, source: source, text: source, board: null };
+    }
+    ui.draft = draft;
     return result;
   }
+  /* Residentes de médicos programados en quirófano que no salen en el rol. Quien eligió Piso en Rol de R1 conserva ese destino. */
+  function releasedResidents(result) {
+    return result.omittedDoctors.flatMap(function (doctor) { return doctor.residents; }).filter(function (person) {
+      var priorities = ((state.r1Priorities || {})[engine.personKey(person)] || {})[ui.shift] || [];
+      return person.grade <= 2 && !priorities.includes('service:piso');
+    }).map(function (person) { return engine.formatResidents([person]); });
+  }
+  function draftBoard(draft) {
+    if (!draft.board) { draft.board = roleBoard.parse(draft.text); roleBoard.setAvailable(draft.board, draft.role); }
+    return draft.board;
+  }
+  function pendingText() {
+    var names = draftBoard(ui.draft).sections[0].rows[0].names;
+    return names.length ? 'Sin colocar, no salen en el texto: ' + names.join(', ') : '';
+  }
   function render() {
+    endDrag();
     app.querySelectorAll('details[data-detail]').forEach(function (detail) { ui.detailStates[detail.getAttribute('data-detail')] = detail.open; });
     if (ui.tab === 'crear') app.innerHTML = renderCreate();
     else if (ui.tab === 'equipo') app.innerHTML = renderTeam();
@@ -144,8 +167,147 @@
     return hero('', 'Tu equipo, <span>en orden.</span>', '') +
       '<section class="card selection-card"><div class="selection-grid"><div><div class="field-title"><span>FECHA DEL ROL</span><button class="small-action" data-action="today">Hoy</button></div><label aria-label="Fecha del rol"><input type="date" id="create-date" value="' + h(ui.date) + '" required></label></div><div><div class="field-title">TURNO</div><div class="segmented" aria-label="Seleccionar turno"><button data-action="shift" data-shift="matutino" class="' + (ui.shift === 'matutino' ? 'active' : '') + '" aria-pressed="' + (ui.shift === 'matutino') + '">' + icon('sun') + 'Matutino</button><button data-action="shift" data-shift="vespertino" class="' + (ui.shift === 'vespertino' ? 'active' : '') + '" aria-pressed="' + (ui.shift === 'vespertino') + '">' + icon('moon') + 'Vespertino</button></div></div></div></section>' +
       renderPostGuard(result) +
-      renderOperatingRooms() + '<section class="card preview-card" aria-label="Vista previa"><div class="preview-head"><h2>Vista previa</h2></div><div class="preview-controls"><label class="switch-row" for="floor-r1-switch"><span>Resto de R1 al terminar actividades</span><input type="checkbox" role="switch" id="floor-r1-switch" data-setting="floorR1Reminder"' + (state.settings.floorR1Reminder ? ' checked' : '') + '><span class="switch-track" aria-hidden="true"></span></label></div><div class="preview-text-wrap"><textarea id="preview-text" class="preview-text" aria-label="Texto del rol, editable" spellcheck="false">' + h(ui.preview) + '</textarea></div><div class="preview-footer">' + reportActions() + '</div></section>';
+      renderOperatingRooms() + '<section class="card preview-card" aria-label="Vista previa"><div class="preview-head"><h2>Vista previa</h2></div><div class="preview-controls"><label class="switch-row" for="floor-r1-switch"><span>Resto de R1 al terminar actividades</span><input type="checkbox" role="switch" id="floor-r1-switch" data-setting="floorR1Reminder"' + (state.settings.floorR1Reminder ? ' checked' : '') + '><span class="switch-track" aria-hidden="true"></span></label></div>' + renderPreviewBody() + '<div class="preview-footer"><p class="pending-tags" id="pending-tags" role="status">' + h(pendingText()) + '</p>' + reportActions() + '</div></section>';
   }
+  function renderPreviewBody() {
+    var tags = ui.previewMode === 'tags';
+    return '<div class="preview-text-wrap"><div class="preview-tools"><div class="segmented" aria-label="Forma de editar el rol">' + [['tags', 'Etiquetas'], ['text', 'Texto']].map(function (mode) {
+      var active = ui.previewMode === mode[0];
+      return '<button type="button" data-action="preview-mode" data-mode="' + mode[0] + '" class="' + (active ? 'active' : '') + '" aria-pressed="' + active + '">' + mode[1] + '</button>';
+    }).join('') + '</div><button type="button" class="small-action" id="reset-draft" data-action="reset-draft"' + (ui.draft.text === ui.draft.source ? ' hidden' : '') + '>Restablecer</button></div>' +
+      '<div id="role-board" class="role-board"' + (tags ? '' : ' hidden') + '>' + (tags ? renderBoard() : '') + '</div>' +
+      '<textarea id="preview-text" class="preview-text" aria-label="Texto del rol, editable" spellcheck="false"' + (tags ? ' hidden' : '') + '>' + h(ui.draft.text) + '</textarea></div>';
+  }
+  function renderBoard() {
+    var board = draftBoard(ui.draft);
+    return '<p class="tag-hint" id="tag-hint">Mantén presionado un residente y arrástralo a su nueva posición.</p>' + (board.title.length ? '<p class="tag-title">' + board.title.map(h).join('<br>') + '</p>' : '') + board.sections.map(function (section, sectionIndex) {
+      return '<section class="tag-section' + (section.tray ? ' tag-tray' : '') + '"><h3>' + h(section.label) + (section.tray ? ' <small>No salen en el texto hasta que los coloques</small>' : '') + '</h3><div class="tag-rows">' + section.rows.map(function (row, rowIndex) {
+        var index = -1; var hasDoctor = row.names.some(function (name) { return roleBoard.kindOf(name) === 'doctor'; });
+        return '<div class="tag-row' + (row.names.length ? '' : ' tag-row-empty') + '" data-section="' + sectionIndex + '" data-row="' + rowIndex + '">' + (row.prefix ? '<span class="tag-room">' + h(row.prefix) + '</span>' : '') + row.names.map(function (name) {
+          var kind = roleBoard.kindOf(name);
+          /* Rotantes acompaña siempre a su médico en el texto; aquí no se muestra porque no se reorganiza. */
+          if (kind === 'rotantes' && hasDoctor) return '';
+          if (!roleBoard.isMovable(name)) return '<span class="tag-fixed tag-fixed-' + kind + '">' + h(name) + '</span>';
+          index += 1;
+          return '<button type="button" class="role-tag tag-' + kind + '" data-index="' + index + '" aria-describedby="tag-hint">' + h(name) + '</button>';
+        }).join('') + (section.tray && !row.names.length ? '<span class="tag-empty">Suelta aquí para quitarlo del texto</span>' : '') + '</div>';
+      }).join('') + (section.tray || section.key === 'Quirófano' ? '' : '<div class="tag-row tag-row-new" data-section="' + sectionIndex + '" data-row=""><span>' + (section.rows.length ? 'Nuevo renglón' : 'Sin asignar') + '</span></div>') + '</div>' + (section.note ? '<p class="tag-note">' + h(roleBoard.FLOOR_NOTE) + '</p>' : '') + '</section>';
+    }).join('');
+  }
+  function syncDraft() {
+    document.getElementById('preview-text').value = ui.draft.text;
+    document.getElementById('reset-draft').hidden = ui.draft.text === ui.draft.source;
+    document.getElementById('pending-tags').textContent = pendingText();
+  }
+  function moveTag(from, to) {
+    var place = roleBoard.move(draftBoard(ui.draft), from, to);
+    if (!place) return null;
+    ui.draft.text = roleBoard.serialize(ui.draft.board);
+    document.getElementById('role-board').innerHTML = renderBoard();
+    syncDraft();
+    return place;
+  }
+  function rowPosition(row) { return { section: Number(row.dataset.section), row: row.dataset.row === '' ? null : Number(row.dataset.row) }; }
+  function tagPosition(tag) { return Object.assign(rowPosition(tag.closest('.tag-row')), { index: Number(tag.dataset.index) }); }
+
+  function startDrag() {
+    var rect = drag.tag.getBoundingClientRect();
+    clearTimeout(drag.timer);
+    drag.active = true;
+    drag.offsetX = drag.x - rect.left; drag.offsetY = drag.y - rect.top;
+    drag.ghost = drag.tag.cloneNode(true);
+    drag.ghost.classList.add('tag-ghost'); drag.ghost.setAttribute('aria-hidden', 'true');
+    drag.ghost.style.width = rect.width + 'px';
+    drag.slot = drag.tag.cloneNode(true);
+    drag.slot.classList.add('tag-slot'); drag.slot.setAttribute('aria-hidden', 'true');
+    /* Se mide una sola vez, sin la etiqueta levantada: el destino depende del dedo y no de cómo se reacomoda el tablero. */
+    var board = document.getElementById('role-board');
+    var rows = Array.from(board.querySelectorAll('.tag-row'));
+    rows.map(function (row) { return row.getBoundingClientRect().height; }).forEach(function (height, index) { rows[index].style.minHeight = height + 'px'; });
+    drag.tag.classList.add('tag-lifted');
+    var origin = board.getBoundingClientRect();
+    var measure = function (element) {
+      var box = element.getBoundingClientRect();
+      return { element: element, top: box.top - origin.top, bottom: box.bottom - origin.top, left: box.left - origin.left, right: box.right - origin.left, middle: box.left + box.width / 2 - origin.left };
+    };
+    drag.rows = rows.map(function (row) { return Object.assign(measure(row), { tags: Array.from(row.querySelectorAll('.role-tag:not(.tag-lifted)')).map(measure) }); });
+    /* La etiqueta original permanece en el documento: es el destino del toque en curso. */
+    drag.tag.parentNode.insertBefore(drag.slot, drag.tag);
+    document.body.appendChild(drag.ghost);
+    document.body.classList.add('dragging-tag');
+    updateDrag();
+    requestAnimationFrame(scrollWhileDragging);
+  }
+  function updateDrag() {
+    drag.ghost.style.transform = 'translate(' + (drag.x - drag.offsetX) + 'px,' + (drag.y - drag.offsetY) + 'px) scale(1.06)';
+    var area = document.getElementById('role-board').getBoundingClientRect();
+    if (drag.y < area.top - 60 || drag.y > area.bottom + 60) { drag.tag.parentNode.insertBefore(drag.slot, drag.tag); drag.target = null; return; }
+    var x = Math.max(1, Math.min(drag.x - area.left, area.width - 1)); var y = drag.y - area.top;
+    var distance = function (row) { return Math.hypot(Math.max(row.left - x, x - row.right, 0), Math.max(row.top - y, y - row.bottom, 0)); };
+    var row = drag.rows.reduce(function (best, item) { return distance(item) < distance(best) ? item : best; });
+    var tags = row.tags; var index = 0;
+    if (tags.length) y = Math.max(tags[0].top + 1, Math.min(y, tags[tags.length - 1].bottom - 1));
+    while (index < tags.length && (tags[index].bottom <= y || (tags[index].top <= y && x > tags[index].middle))) index += 1;
+    row.element.insertBefore(drag.slot, tags[index] ? tags[index].element : null);
+    drag.target = Object.assign(rowPosition(row.element), { index: index });
+  }
+  function scrollWhileDragging() {
+    if (!drag || !drag.active) return;
+    var nav = document.querySelector('.bottom-nav').getBoundingClientRect();
+    var above = 70 - drag.y; var below = drag.y - (nav.top - 50);
+    var speed = above > 0 ? -Math.min(14, 2 + above / 5) : below > 0 ? Math.min(14, 2 + below / 5) : 0;
+    if (speed) { window.scrollBy(0, speed); updateDrag(); }
+    requestAnimationFrame(scrollWhileDragging);
+  }
+  function endDrag() {
+    if (!drag) return;
+    clearTimeout(drag.timer);
+    if (drag.active) {
+      drag.ghost.remove(); drag.slot.remove();
+      drag.tag.classList.remove('tag-lifted');
+      drag.rows.forEach(function (row) { row.element.style.minHeight = ''; });
+      document.body.classList.remove('dragging-tag');
+    }
+    drag = null;
+  }
+  app.addEventListener('pointerdown', function (event) {
+    var tag = event.target.closest('.role-tag');
+    if (!tag || drag || !event.isPrimary || event.button !== 0) return;
+    drag = { tag: tag, id: event.pointerId, mouse: event.pointerType === 'mouse', startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, active: false, target: null };
+    /* Con el dedo se espera un momento para no estorbar el desplazamiento de la página. */
+    if (!drag.mouse) drag.timer = setTimeout(startDrag, 180);
+  });
+  document.addEventListener('pointermove', function (event) {
+    if (!drag || event.pointerId !== drag.id) return;
+    drag.x = event.clientX; drag.y = event.clientY;
+    if (drag.active) updateDrag();
+    else if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) > (drag.mouse ? 4 : 10)) { if (drag.mouse) startDrag(); else endDrag(); }
+  });
+  document.addEventListener('pointerup', function (event) {
+    if (!drag || event.pointerId !== drag.id) return;
+    var from = tagPosition(drag.tag); var target = drag.target;
+    endDrag();
+    if (target) moveTag(from, target);
+  });
+  document.addEventListener('pointercancel', function (event) { if (drag && event.pointerId === drag.id) endDrag(); });
+  window.addEventListener('blur', endDrag);
+  app.addEventListener('touchmove', function (event) { if (drag && drag.active && event.cancelable) event.preventDefault(); }, { passive: false });
+  app.addEventListener('contextmenu', function (event) { if (event.target.closest('.role-tag')) event.preventDefault(); });
+  app.addEventListener('keydown', function (event) {
+    var tag = event.target.closest('.role-tag');
+    if (!tag || drag || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    var from = tagPosition(tag); var place = null;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      var index = from.index + (event.key === 'ArrowLeft' ? -1 : 1);
+      if (index >= 0 && index < tag.closest('.tag-row').querySelectorAll('.role-tag').length) place = moveTag(from, Object.assign({}, from, { index: index }));
+    } else {
+      var rows = Array.from(app.querySelectorAll('.tag-row')); var step = event.key === 'ArrowUp' ? -1 : 1;
+      for (var next = rows.indexOf(tag.closest('.tag-row')) + step; rows[next] && !place; next += step) place = moveTag(from, Object.assign(rowPosition(rows[next]), { index: from.index }));
+    }
+    if (place) app.querySelector('.tag-row[data-section="' + place.section + '"][data-row="' + place.row + '"] [data-index="' + place.index + '"]').focus();
+  });
+
   function operatingDoctorId(doctor) { return doctor.sourceDoctorId || doctor.id; }
   function operatingDoctorLabel(doctor) {
     var label = doctorLabel(doctor);
@@ -356,10 +518,10 @@
   async function publish(action) {
     generate();
     try {
-      if (action === 'copy') { await copyText(ui.preview); toast('Texto copiado.'); }
-      else if (window.Android && typeof window.Android.shareText === 'function') window.Android.shareText(ui.preview);
-      else if (navigator.share) await navigator.share({ title: 'Turno ' + ui.shift, text: ui.preview });
-      else { await copyText(ui.preview); toast('Texto copiado. Pégalo donde lo compartirás.'); }
+      if (action === 'copy') { await copyText(ui.draft.text); toast('Texto copiado.'); }
+      else if (window.Android && typeof window.Android.shareText === 'function') window.Android.shareText(ui.draft.text);
+      else if (navigator.share) await navigator.share({ title: 'Turno ' + ui.shift, text: ui.draft.text });
+      else { await copyText(ui.draft.text); toast('Texto copiado. Pégalo donde lo compartirás.'); }
     } catch (error) { if (error.name !== 'AbortError') toast(error.message || 'No fue posible completar la acción.'); }
   }
 
@@ -405,6 +567,8 @@
       var roleForm = Array.from(app.querySelectorAll('[data-form="r1-priorities"]')).find(function (form) { return form.dataset.key === button.dataset.key && form.dataset.shift === button.dataset.shift; });
       if (roleForm) roleForm.scrollIntoView({ block: 'center' });
     }
+    else if (action === 'preview-mode') { ui.previewMode = button.dataset.mode; render(); }
+    else if (action === 'reset-draft') { delete ui.drafts[ui.date + '|' + ui.shift]; render(); toast('Rol restablecido.'); }
     else if (action === 'today') { ui.date = localDate(); render(); }
     else if (action === 'copy' || action === 'share') publish(action);
     else if (action === 'add-doctor') showAddDoctor(button.dataset.shift);
@@ -429,7 +593,7 @@
     else if (action === 'close-modal') closeModal();
     else if (action === 'export') exportBackup();
     else if (action === 'import') requestImport();
-    else if (action === 'confirm-import' && pendingImport) { state = pendingImport; pendingImport = null; ui.absenceDraft = { doctorId: '', coverDoctorId: '', residentId: '', start: '', end: '', note: '' }; save(); closeModal(); render(); toast('Respaldo restaurado.'); }
+    else if (action === 'confirm-import' && pendingImport) { state = pendingImport; pendingImport = null; ui.drafts = {}; ui.absenceDraft = { doctorId: '', coverDoctorId: '', residentId: '', start: '', end: '', note: '' }; save(); closeModal(); render(); toast('Respaldo restaurado.'); }
     else if (action === 'delete-absence') { state.absences = state.absences.filter(function (absence) { return absence.id !== button.dataset.id; }); save(); render(); toast('Ausencia eliminada.'); }
     else if (action === 'delete-doctor') {
       var doctor = state.doctors.find(function (person) { return person.id === button.dataset.id; });
@@ -470,7 +634,15 @@
       } else if (input.id === 'create-date' && input.value) {
         if (!engine.validDateRange(input.value, input.value)) throw new Error('Elige una fecha válida entre 1900 y 2200.');
         ui.date = input.value; render();
-      } else if (input.dataset.setting) { state.settings[input.dataset.setting] = input.type === 'checkbox' ? input.checked : input.value; save(); render(); }
+      } else if (input.dataset.setting) {
+        var arranged = ui.draft.text !== ui.draft.source ? draftBoard(ui.draft) : null;
+        state.settings[input.dataset.setting] = input.type === 'checkbox' ? input.checked : input.value; save();
+        if (arranged && input.dataset.setting === 'floorR1Reminder') {
+          generate(); roleBoard.setFloorNote(arranged, input.checked);
+          ui.draft.board = arranged; ui.draft.text = roleBoard.serialize(arranged);
+        }
+        render();
+      }
       else if (input.id === 'guard-count') changeGroupCount(Number(input.value), false);
       else if (input.dataset.dutyField) {
         engine.setDutyReference(state, input.value, localDate()); save(); render();
@@ -486,7 +658,7 @@
   document.addEventListener('input', function (event) {
     if (event.target.closest('#add-absence')) captureAbsenceDraft(event.target.closest('form'));
     if (event.target.id === 'preview-text') {
-      ui.preview = event.target.value; ui.previewEdited = true;
+      ui.draft.text = event.target.value; ui.draft.board = null; syncDraft();
     }
   });
   document.addEventListener('submit', function (event) {
@@ -542,6 +714,7 @@
   });
   document.getElementById('modal').addEventListener('click', function (event) { if (event.target === event.currentTarget) closeModal(); });
   document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') endDrag();
     var modal = document.getElementById('modal');
     if (modal.hidden) return;
     if (event.key === 'Escape') { closeModal(); return; }
